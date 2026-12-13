@@ -2,3 +2,9 @@ target
 data
 .env
 .git
+
+worker
+
+# Saved receipts and emails
+*.html
+*.eml

@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -22,10 +22,10 @@ use tracing::{error, info, warn};
 use crate::{
     config::Config,
     gemini,
-    gmail::{Email, Gmail},
+    inbox::{Email, Inbox},
     order::{Receipt, Unit, dollars},
-    receipt,
-    store::{Batch, Store, StoredUnit, VenmoUser},
+    receipt::{self, Kind},
+    store::{Batch, Order, Store, StoredUnit, VenmoUser},
     venmo::{RequestError, Venmo, clean_username},
 };
 
@@ -33,23 +33,37 @@ const MAIL_INTERVAL: Duration = Duration::from_secs(60);
 const SEND_INTERVAL: Duration = Duration::from_secs(5);
 /// Discord allows 25 options per menu and 5 menus per message.
 const MENU_SIZE: usize = 25;
-const MAX_UNITS: usize = MENU_SIZE * 5;
+/// Also keeps the order post under Discord's limit of 6000 characters.
+const MAX_UNITS: usize = 50;
+/// Tries before telling the owner that an email can't be handled.
+const QUICK_TRIES: u32 = 3;
 const SORRY: &str = "Something went wrong. Please try again.";
+
+/// An email that couldn't be handled yet.
+#[derive(Default)]
+struct Retry {
+    tries: u32,
+    told: bool,
+    not_before: Option<Instant>,
+}
 
 struct Claim {
     order_id: i64,
-    menu: usize,
+    /// The units this menu covers. Those not picked are released.
+    offered: Vec<i64>,
     picked: Vec<i64>,
 }
 
 pub struct App {
     cfg: Config,
     store: Store,
-    gmail: Gmail,
+    inbox: Inbox,
     venmo: Option<Venmo>,
     http: reqwest::Client,
     /// Choices made by people we're still asking for a Venmo username.
     waiting: Mutex<HashMap<UserId, Claim>>,
+    /// Held while a request is being sent, so shutdown can wait for it.
+    sending: tokio::sync::Mutex<()>,
 }
 
 type Context<'a> = poise::Context<'a, Arc<App>, anyhow::Error>;
@@ -58,16 +72,18 @@ pub async fn run(cfg: Config, http: reqwest::Client) -> Result<()> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     let app = Arc::new(App {
         store: Store::open(&cfg.data_dir.join("bot.db"))?,
-        gmail: Gmail::new(http.clone(), &cfg.data_dir, &cfg.receipt_senders)?,
+        inbox: Inbox::new(http.clone(), &cfg.inbox)?,
         venmo: cfg
             .venmo_token
             .as_deref()
             .map(|t| Venmo::new(http.clone(), t)),
         waiting: Mutex::default(),
+        sending: tokio::sync::Mutex::default(),
         http,
         cfg,
     });
     let token = app.cfg.discord_token.clone();
+    let running = app.clone();
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![venmo(), testorder()],
@@ -76,24 +92,11 @@ pub async fn run(cfg: Config, http: reqwest::Client) -> Result<()> {
         })
         .setup(move |ctx, ready, fw| {
             Box::pin(async move {
-                let guild = GuildId::new(app.cfg.guild_id);
-                poise::builtins::register_in_guild(ctx, &fw.options().commands, guild).await?;
-                info!(
-                    "signed in as {} (dry run: {})",
-                    ready.user.name, app.cfg.dry_run
-                );
-                let interrupted = app.store.recover_interrupted()?;
-                if !interrupted.is_empty() {
-                    let names: Vec<_> = interrupted.iter().map(|u| u.name.as_str()).collect();
-                    let text = format!(
-                        "I was stopped while sending Venmo requests for: {}. Check Venmo to see \
-                         whether they went out; I won't resend them.",
-                        names.join(", ")
-                    );
-                    app.tell_owner(ctx, &text).await;
+                if let Err(e) = start(&app, ctx, ready, fw).await {
+                    // Poise would stay online without doing anything. Exit so Docker restarts us.
+                    error!("startup failed: {e:#}");
+                    std::process::exit(1);
                 }
-                tokio::spawn(mail_loop(app.clone(), ctx.clone()));
-                tokio::spawn(send_loop(app.clone(), ctx.clone()));
                 Ok(app)
             })
         })
@@ -107,8 +110,65 @@ pub async fn run(cfg: Config, http: reqwest::Client) -> Result<()> {
         shutdown_signal().await;
         shards.shutdown_all().await;
     });
-    client.start().await?;
+    let result = client.start().await;
+    // Let a request that's already going out finish, and don't start another.
+    let _last = running.sending.lock().await;
+    Ok(result?)
+}
+
+async fn start(
+    app: &Arc<App>,
+    ctx: &serenity::Context,
+    ready: &serenity::Ready,
+    fw: &poise::Framework<Arc<App>, anyhow::Error>,
+) -> Result<()> {
+    let guild = GuildId::new(app.cfg.guild_id);
+    poise::builtins::register_in_guild(ctx, &fw.options().commands, guild)
+        .await
+        .context("registering commands; check GUILD_ID")?;
+    info!(
+        "signed in as {} (dry run: {})",
+        ready.user.name, app.cfg.dry_run
+    );
+    // Read these before the loops start, so they only hold work from the last run.
+    let interrupted = app.store.interrupted()?;
+    let unposted = app.store.take_unposted()?;
+    tokio::spawn(recover(app.clone(), ctx.clone(), interrupted, unposted));
+    tokio::spawn(mail_loop(app.clone(), ctx.clone()));
+    tokio::spawn(send_loop(app.clone(), ctx.clone()));
     Ok(())
+}
+
+/// Tell the owner about work that was cut off when the bot last stopped.
+async fn recover(
+    app: Arc<App>,
+    ctx: serenity::Context,
+    interrupted: Vec<Batch>,
+    unposted: Vec<i64>,
+) {
+    for order_id in unposted {
+        if let Err(e) = app.ask_owner(&ctx, order_id).await {
+            // The buttons on the first DM still work.
+            warn!("couldn't ask about order {order_id} again: {e:#}");
+        }
+    }
+    for batch in interrupted {
+        let text = format!(
+            "I was stopped while requesting {} from {} for {}. Check Venmo to see whether it went \
+             out; I won't resend it.",
+            dollars(batch.total()),
+            mention(batch.user_id),
+            batch.names()
+        );
+        while let Err(e) = app.try_dm(&ctx, app.owner(), &text).await {
+            warn!("couldn't report an interrupted request: {e:#}");
+            tokio::time::sleep(MAIL_INTERVAL).await;
+        }
+        if let Err(e) = app.store.finish(&batch, "unknown") {
+            error!("recording an interrupted request failed: {e:#}");
+        }
+        app.refresh(&ctx, batch.order_id).await;
+    }
 }
 
 async fn shutdown_signal() {
@@ -169,8 +229,10 @@ async fn testorder(ctx: Context<'_>) -> Result<()> {
     ctx.defer_ephemeral().await?;
     let receipt = receipt::parse_grubhub(include_str!("../tests/fixtures/grubhub_synthetic.html"))?;
     let units = receipt.units()?;
-    app.ask_owner(ctx.serenity_context(), "Test order", &receipt, &units, "")
-        .await?;
+    let order_id = app
+        .store
+        .add_order(None, "Test order", "", &receipt, &units, true)?;
+    app.ask_owner(ctx.serenity_context(), order_id).await?;
     ctx.say("I sent you a DM about a test order.").await?;
     Ok(())
 }
@@ -233,9 +295,15 @@ impl App {
                 let ComponentInteractionDataKind::StringSelect { values } = &i.data.kind else {
                     return Ok(());
                 };
+                let order_id = order.parse()?;
+                let units = self.store.units(order_id)?;
+                let menu = units
+                    .chunks(MENU_SIZE)
+                    .nth(menu.parse()?)
+                    .context("no such menu")?;
                 let claim = Claim {
-                    order_id: order.parse()?,
-                    menu: menu.parse()?,
+                    order_id,
+                    offered: menu.iter().map(|u| u.id).collect(),
                     picked: values.iter().filter_map(|v| v.parse().ok()).collect(),
                 };
                 self.on_claim(ctx, i, claim).await
@@ -299,8 +367,12 @@ impl App {
                 .await?;
             return Ok(());
         }
-        let reply = self.claim(i.user.id, &claim)?;
-        i.create_response(ctx, private(reply)).await?;
+        // The channel post shows who has what, so only speak up when something went wrong.
+        let response = match self.claim(i.user.id, &claim)? {
+            Some(problem) => private(problem),
+            None => CreateInteractionResponse::Acknowledge,
+        };
+        i.create_response(ctx, response).await?;
         self.refresh(ctx, claim.order_id).await;
         Ok(())
     }
@@ -310,7 +382,8 @@ impl App {
         if m.data.custom_id != "venmo" {
             return Ok(());
         }
-        m.defer_ephemeral(ctx).await?;
+        m.create_response(ctx, CreateInteractionResponse::Acknowledge)
+            .await?;
         let typed = m
             .data
             .components
@@ -323,23 +396,26 @@ impl App {
             .unwrap_or_default();
         let mut claimed_order = None;
         let reply = match self.link_venmo(m.user.id, typed).await {
-            Err(e) => format!("{e} Use `/venmo` to set it, then pick your items again."),
-            Ok(v) => {
-                let saved = format!("Saved **@{}** for next time.", v.username);
+            Err(e) => Some(format!(
+                "{e} Use `/venmo` to set it, then pick your items again."
+            )),
+            Ok(_) => {
                 let claim = self.waiting.lock().unwrap().remove(&m.user.id);
                 match claim {
                     Some(claim) => {
                         claimed_order = Some(claim.order_id);
-                        format!("{saved} {}", self.claim(m.user.id, &claim)?)
+                        self.claim(m.user.id, &claim)?
                     }
-                    None => format!("{saved} Now pick your items again."),
+                    None => Some("I saved your Venmo name. Now pick your items again.".into()),
                 }
             }
         };
-        let followup = CreateInteractionResponseFollowup::new()
-            .ephemeral(true)
-            .content(reply);
-        m.create_followup(ctx, followup).await?;
+        if let Some(reply) = reply {
+            let followup = CreateInteractionResponseFollowup::new()
+                .ephemeral(true)
+                .content(reply);
+            m.create_followup(ctx, followup).await?;
+        }
         if let Some(order_id) = claimed_order {
             self.refresh(ctx, order_id).await;
         }
@@ -381,50 +457,34 @@ impl App {
         Ok(found)
     }
 
-    fn claim(&self, user: UserId, claim: &Claim) -> Result<String> {
-        let units = self.store.units(claim.order_id)?;
-        let menu = units
-            .chunks(MENU_SIZE)
-            .nth(claim.menu)
-            .context("no such menu")?;
-        let offered: Vec<i64> = menu.iter().map(|u| u.id).collect();
+    /// Returns a message for the user if someone else already has any of their picks.
+    fn claim(&self, user: UserId, claim: &Claim) -> Result<Option<String>> {
         let due = now() + self.cfg.claim_delay_secs;
-        let taken = self
-            .store
-            .claim(claim.order_id, &offered, &claim.picked, user.get(), due)?;
+        let taken = self.store.claim(
+            claim.order_id,
+            &claim.offered,
+            &claim.picked,
+            user.get(),
+            due,
+        )?;
 
-        let units = self.store.units(claim.order_id)?;
-        let mine: Vec<_> = units
-            .iter()
-            .filter(|u| u.state == "pending" && u.user_id == Some(user.get()))
-            .collect();
-        let mut reply = if mine.is_empty() {
-            "You have nothing waiting to be requested.".to_owned()
-        } else {
-            let names: Vec<_> = mine.iter().map(|u| u.name.as_str()).collect();
-            let next = if user == self.owner() {
-                "No request needed, since you paid.".to_owned()
-            } else {
-                let total = dollars(mine.iter().map(|u| u.owed).sum());
-                format!(
-                    "I'll send one Venmo request for **{total}** <t:{due}:R>. \
-                     Change your picks before then to update it."
-                )
-            };
-            format!("Yours: {}. {next}", names.join(", "))
-        };
-        if !taken.is_empty() {
-            reply += &format!("\nAlready claimed by someone else: {}.", taken.join(", "));
-        }
-        Ok(clip(&reply, 1800))
+        Ok((!taken.is_empty()).then(|| {
+            let text = format!("Already claimed by someone else: {}.", taken.join(", "));
+            clip(&text, 1800)
+        }))
     }
 
     // ------------------------------------------------------------ messages
 
-    async fn dm(&self, ctx: &serenity::Context, user: UserId, text: &str) {
+    async fn try_dm(&self, ctx: &serenity::Context, user: UserId, text: &str) -> Result<()> {
         let message = CreateMessage::new().content(clip(text, 1900));
-        if let Err(e) = user.direct_message(ctx, message).await {
-            warn!("couldn't DM {user}: {e}");
+        user.direct_message(ctx, message).await?;
+        Ok(())
+    }
+
+    async fn dm(&self, ctx: &serenity::Context, user: UserId, text: &str) {
+        if let Err(e) = self.try_dm(ctx, user, text).await {
+            warn!("couldn't DM {user}: {e:#}");
         }
     }
 
@@ -433,32 +493,22 @@ impl App {
     }
 
     /// Show the owner what was read from a receipt and ask whether to split it.
-    async fn ask_owner(
-        &self,
-        ctx: &serenity::Context,
-        title: &str,
-        receipt: &Receipt,
-        units: &[Unit],
-        warning: &str,
-    ) -> Result<()> {
-        ensure!(
-            units.len() <= MAX_UNITS,
-            "it has more than {MAX_UNITS} items"
-        );
-        let id = self
+    async fn ask_owner(&self, ctx: &serenity::Context, id: i64) -> Result<()> {
+        let order = self.store.order(id)?;
+        let items: Vec<_> = self
             .store
-            .add_order(title, receipt, units, self.cfg.dry_run)?;
-        let items: Vec<_> = units
+            .units(id)?
             .iter()
-            .map(|u| format!("• {}: {}", u.name, dollars(u.owed)))
+            .map(|u| format!("• {}: {}", clip(&u.name, 60), dollars(u.owed)))
             .collect();
         let description = format!(
-            "{warning}Total {}. Each item's share, including fees, tax and tip:\n{}",
-            dollars(receipt.total),
+            "{}Total {}. Each item's share, including fees, tax and tip:\n{}",
+            order.warning,
+            dollars(order.total),
             items.join("\n")
         );
         let embed = CreateEmbed::new()
-            .title(clip(title, 250))
+            .title(clip(&order.title, 250))
             .description(clip(&description, 4000));
         let buttons = CreateActionRow::Buttons(vec![
             CreateButton::new(format!("group:yes:{id}"))
@@ -476,45 +526,22 @@ impl App {
         Ok(())
     }
 
-    fn order_embed(&self, order_id: i64) -> Result<CreateEmbed> {
+    fn order_embeds(&self, order_id: i64) -> Result<Vec<CreateEmbed>> {
         let order = self.store.order(order_id)?;
         let units = self.store.units(order_id)?;
-        let lines: Vec<_> = units
-            .iter()
-            .map(|u| unit_line(u, self.cfg.owner_id))
-            .collect();
-        let intro = if self.cfg.dry_run || order.dry_run {
-            "**Test mode: no real requests.**\n"
-        } else {
-            ""
-        };
-        let description = format!(
-            "{intro}Pick what you ordered below. Prices include a share of fees, tax and tip \
-             ({} total).\n\n{}",
-            dollars(order.total),
-            lines.join("\n")
-        );
-        Ok(CreateEmbed::new()
-            .title(clip(&order.title, 250))
-            .description(clip(&description, 4000)))
+        Ok(order_embeds(
+            &order,
+            &units,
+            self.cfg.owner_id,
+            self.cfg.dry_run || order.dry_run,
+        ))
     }
 
     async fn post_order(&self, ctx: &serenity::Context, order_id: i64) -> Result<()> {
         let units = self.store.units(order_id)?;
-        let menus = units.chunks(MENU_SIZE).enumerate().map(|(n, chunk)| {
-            let options = chunk.iter().map(menu_option).collect();
-            let menu = CreateSelectMenu::new(
-                format!("claim:{order_id}:{n}"),
-                CreateSelectMenuKind::String { options },
-            )
-            .placeholder("What did you order?")
-            .min_values(0)
-            .max_values(chunk.len() as u8);
-            CreateActionRow::SelectMenu(menu)
-        });
         let message = CreateMessage::new()
-            .embed(self.order_embed(order_id)?)
-            .components(menus.collect());
+            .embeds(self.order_embeds(order_id)?)
+            .components(menu_rows(order_id, &units));
         let sent = ChannelId::new(self.cfg.channel_id)
             .send_message(ctx, message)
             .await?;
@@ -525,7 +552,7 @@ impl App {
     async fn refresh(&self, ctx: &serenity::Context, order_id: i64) {
         let result = async {
             if let Some(id) = self.store.order(order_id)?.message_id {
-                let edit = EditMessage::new().embed(self.order_embed(order_id)?);
+                let edit = EditMessage::new().embeds(self.order_embeds(order_id)?);
                 ChannelId::new(self.cfg.channel_id)
                     .edit_message(ctx, MessageId::new(id), edit)
                     .await?;
@@ -560,35 +587,112 @@ impl App {
     async fn check_mail(
         &self,
         ctx: &serenity::Context,
-        attempts: &mut HashMap<String, u32>,
+        retries: &mut HashMap<String, Retry>,
     ) -> Result<()> {
-        for id in self.gmail.recent().await? {
+        let ids = self.inbox.list().await?;
+        retries.retain(|id, _| ids.contains(id));
+        for id in ids {
             if self.store.is_seen(&id)? {
+                self.inbox.delete(&id).await?;
                 continue;
             }
-            let email = self.gmail.fetch(&id).await?;
-            if receipt::looks_like_receipt(&email.html) {
-                let outcome = async {
-                    let (receipt, units, warning) = self.read_receipt(&email).await?;
-                    self.ask_owner(ctx, &email.subject, &receipt, &units, warning)
-                        .await
-                };
-                if let Err(e) = outcome.await {
-                    warn!("receipt from {} failed: {e:#}", email.from);
-                    // Outages pass, so try a few times before giving up.
-                    let tries = attempts.entry(id.clone()).or_default();
-                    *tries += 1;
-                    if *tries < 3 {
-                        continue;
-                    }
-                    let text = format!("I couldn't read the receipt \"{}\": {e:#}", email.subject);
-                    self.tell_owner(ctx, &text).await;
+            let wait = retries.get(&id).and_then(|r| r.not_before);
+            if wait.is_some_and(|t| Instant::now() < t) {
+                continue;
+            }
+            let email = self.inbox.fetch(&id).await?;
+            if let Err(e) = self.handle_email(ctx, &id, &email).await {
+                warn!("email from {} failed: {e:#}", email.from);
+                let retry = retries.entry(id.clone()).or_default();
+                if !self.give_up(ctx, &email, &e, retry).await {
+                    continue;
                 }
             }
-            attempts.remove(&id);
+            // Record first: if deleting fails, the email is skipped and deleted next time.
             self.store.mark_seen(&id)?;
+            self.inbox.delete(&id).await?;
         }
         Ok(())
+    }
+
+    /// Success means the owner has been told about the email, or doesn't need to be.
+    async fn handle_email(&self, ctx: &serenity::Context, id: &str, email: &Email) -> Result<()> {
+        if email.is_gmail_confirmation() {
+            let warning = unverified_warning(email);
+            let text = format!("{warning}**{}**\n{}", email.subject, email.text);
+            return self.try_dm(ctx, self.owner(), &text).await;
+        }
+        // An earlier try may have saved the order before something failed.
+        let order_id = match self.store.order_for_email(id)? {
+            Some(order_id) => order_id,
+            None => match receipt::classify(&email.html) {
+                Kind::Receipt => {
+                    let (receipt, units, warning) = self.read_receipt(email).await?;
+                    ensure!(
+                        units.len() <= MAX_UNITS,
+                        "it has more than {MAX_UNITS} items"
+                    );
+                    let warning = format!("{}{warning}", unverified_warning(email));
+                    self.store.add_order(
+                        Some(id),
+                        &email.subject,
+                        &warning,
+                        &receipt,
+                        &units,
+                        self.cfg.dry_run,
+                    )?
+                }
+                Kind::Unclear => {
+                    let text = format!(
+                        "I skipped \"{}\" from {}. It mentions a total but has no subtotal, so I \
+                         can't split it.",
+                        email.subject, email.from
+                    );
+                    return self.try_dm(ctx, self.owner(), &text).await;
+                }
+                Kind::Other => {
+                    info!("skipped \"{}\": not a receipt", email.subject);
+                    return Ok(());
+                }
+            },
+        };
+        if self.store.order(order_id)?.status == "asked" {
+            self.ask_owner(ctx, order_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Decide what to do about an email that failed. True means the owner knows we can't read it,
+    /// so it can be deleted.
+    async fn give_up(
+        &self,
+        ctx: &serenity::Context,
+        email: &Email,
+        error: &anyhow::Error,
+        retry: &mut Retry,
+    ) -> bool {
+        retry.tries += 1;
+        if retry.tries < QUICK_TRIES {
+            return false;
+        }
+        let outage = is_outage(error);
+        if !outage || !retry.told {
+            let plan = if outage {
+                " I'll keep trying."
+            } else {
+                " I've stopped trying."
+            };
+            let text = format!(
+                "I couldn't handle the email \"{}\": {error:#}.{plan}",
+                email.subject
+            );
+            retry.told = self.try_dm(ctx, self.owner(), &text).await.is_ok();
+        }
+        if !outage && retry.told {
+            return true;
+        }
+        retry.not_before = Some(Instant::now() + backoff(retry.tries));
+        false
     }
 
     // ------------------------------------------------------------ requests
@@ -657,8 +761,88 @@ impl App {
     }
 }
 
+/// Failures that may pass or be fixed, as opposed to a receipt we can't make sense of.
+fn is_outage(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        e.downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| !e.is_decode())
+            || e.is::<serenity::Error>()
+            || e.is::<rusqlite::Error>()
+    })
+}
+
+/// Doubles from one minute up to an hour.
+fn backoff(tries: u32) -> Duration {
+    let doublings = tries.saturating_sub(QUICK_TRIES).min(6);
+    Duration::from_secs(60 * 2u64.pow(doublings)).min(Duration::from_secs(3600))
+}
+
+/// The channel post: one embed for each menu, since one can't hold a large order.
+fn order_embeds(
+    order: &Order,
+    units: &[StoredUnit],
+    owner: u64,
+    dry_run: bool,
+) -> Vec<CreateEmbed> {
+    let test = if dry_run {
+        "**Test mode: no real requests.**\n"
+    } else {
+        ""
+    };
+    let intro = format!(
+        "{test}Pick what you ordered below. Prices include a share of fees, tax and tip ({} \
+         total).\n\n",
+        dollars(order.total)
+    );
+    units
+        .chunks(MENU_SIZE)
+        .enumerate()
+        .map(|(n, chunk)| {
+            let lines: Vec<_> = chunk.iter().map(|u| unit_line(u, owner)).collect();
+            let embed = CreateEmbed::new();
+            if n == 0 {
+                embed
+                    .title(clip(&order.title, 250))
+                    .description(intro.clone() + &lines.join("\n"))
+            } else {
+                embed.description(lines.join("\n"))
+            }
+        })
+        .collect()
+}
+
+fn unverified_warning(email: &Email) -> String {
+    if email.verified {
+        return String::new();
+    }
+    let sender = if email.from.is_empty() {
+        "a delivery service"
+    } else {
+        &email.from
+    };
+    format!("⚠️ I couldn't confirm this really came from {sender}, so it could be fake.\n")
+}
+
 fn mention(id: u64) -> String {
     format!("<@{id}>")
+}
+
+fn menu_rows(order_id: i64, units: &[StoredUnit]) -> Vec<CreateActionRow> {
+    units
+        .chunks(MENU_SIZE)
+        .enumerate()
+        .map(|(n, chunk)| {
+            let options = chunk.iter().map(menu_option).collect();
+            let menu = CreateSelectMenu::new(
+                format!("claim:{order_id}:{n}"),
+                CreateSelectMenuKind::String { options },
+            )
+            .placeholder("What did you order?")
+            .min_values(0)
+            .max_values(chunk.len() as u8);
+            CreateActionRow::SelectMenu(menu)
+        })
+        .collect()
 }
 
 fn menu_option(u: &StoredUnit) -> CreateSelectMenuOption {
@@ -680,22 +864,24 @@ fn unit_line(u: &StoredUnit, owner: u64) -> String {
         "sent" => format!(" – ✅ {who} requested"),
         _ => format!(" – ⚠️ {who} needs checking"),
     };
-    format!("• **{}** {}{status}", u.name, dollars(u.owed))
+    format!("• **{}** {}{status}", clip(&u.name, 40), dollars(u.owed))
 }
 
 async fn mail_loop(app: Arc<App>, ctx: serenity::Context) {
-    let mut attempts = HashMap::new();
+    let mut retries = HashMap::new();
     let mut failures = 0;
     let mut tick = tokio::time::interval(MAIL_INTERVAL);
+    // After a slow check, wait a full interval instead of catching up.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        match app.check_mail(&ctx, &mut attempts).await {
+        match app.check_mail(&ctx, &mut retries).await {
             Ok(()) => failures = 0,
             Err(e) => {
                 warn!("checking mail failed: {e:#}");
                 failures += 1;
                 if failures == 5 {
-                    let text = format!("I can't read your Gmail right now: {e:#}");
+                    let text = format!("I can't read the receipt inbox right now: {e:#}");
                     app.tell_owner(&ctx, &text).await;
                 }
             }
@@ -707,15 +893,73 @@ async fn send_loop(app: Arc<App>, ctx: serenity::Context) {
     let mut tick = tokio::time::interval(SEND_INTERVAL);
     loop {
         tick.tick().await;
-        let batches = app.store.take_due(now()).unwrap_or_else(|e| {
-            error!("reading due claims failed: {e:#}");
-            Vec::new()
-        });
-        for batch in batches {
+        loop {
+            let _sending = app.sending.lock().await;
+            let batch = match app.store.take_due(now()) {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(e) => {
+                    error!("reading due claims failed: {e:#}");
+                    break;
+                }
+            };
             if let Err(e) = app.send_batch(&ctx, &batch).await {
                 error!("finishing a request failed: {e:#}");
             }
             app.refresh(&ctx, batch.order_id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_order_fits_in_one_message() {
+        let order = Order {
+            title: "t".repeat(500),
+            warning: String::new(),
+            status: "posted".into(),
+            total: 9_999_999,
+            dry_run: true,
+            message_id: None,
+        };
+        let unit = StoredUnit {
+            id: 1,
+            name: "n".repeat(200),
+            detail: String::new(),
+            owed: 999_999,
+            state: "unknown".into(),
+            user_id: Some(u64::MAX),
+        };
+        let embeds = order_embeds(&order, &vec![unit; MAX_UNITS], 1, true);
+        let sizes: Vec<_> = embeds
+            .into_iter()
+            .map(|e| {
+                let v = serde_json::to_value(e).unwrap();
+                let size = |k: &str| v[k].as_str().map_or(0, |t| t.encode_utf16().count());
+                assert!(size("description") <= 4096);
+                assert_eq!(v["description"].as_str().unwrap().matches('•').count(), 25);
+                size("title") + size("description")
+            })
+            .collect();
+        assert!(sizes.iter().sum::<usize>() <= 6000, "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn tells_outages_from_unreadable_receipts() {
+        let refused = reqwest::get("http://127.0.0.1:1").await.unwrap_err();
+        let wrapped = anyhow::Error::from(refused).context("asking Gemini");
+        assert!(is_outage(&wrapped));
+        assert!(is_outage(&serenity::Error::Other("down").into()));
+        assert!(!is_outage(&anyhow!("the numbers don't add up")));
+    }
+
+    #[test]
+    fn retries_slow_down_to_hourly() {
+        assert_eq!(backoff(QUICK_TRIES).as_secs(), 60);
+        assert_eq!(backoff(QUICK_TRIES + 1).as_secs(), 120);
+        assert_eq!(backoff(1000).as_secs(), 3600);
     }
 }

@@ -1,7 +1,7 @@
 mod bot;
 mod config;
 mod gemini;
-mod gmail;
+mod inbox;
 mod order;
 mod receipt;
 mod store;
@@ -27,11 +27,28 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => bot::run(config::Config::from_env()?, http).await,
-        ["gmail-auth"] => gmail::sign_in(&http, &config::data_dir()).await,
+        ["inbox"] => list_inbox(http).await,
         ["parse", file] => parse(file, None).await,
         ["parse", file, "--gemini"] => parse(file, Some(&http)).await,
-        _ => bail!("usage: discord-bot [gmail-auth | parse <receipt.html> [--gemini]]"),
+        _ => bail!("usage: discord-bot [inbox | parse <receipt.html> [--gemini]]"),
     }
+}
+
+/// Check the connection to the Cloudflare inbox. Leaves the emails where they are.
+async fn list_inbox(http: reqwest::Client) -> Result<()> {
+    let inbox = inbox::Inbox::new(http, &config::inbox()?)?;
+    let ids = inbox.list().await?;
+    println!("Connected. {} waiting.", ids.len());
+    for id in ids {
+        let email = inbox.fetch(&id).await?;
+        let genuine = if email.verified {
+            ""
+        } else {
+            " (sender not confirmed)"
+        };
+        println!("{}: {}{genuine}", email.from, email.subject);
+    }
+    Ok(())
 }
 
 /// Try a saved receipt without Discord or Venmo.

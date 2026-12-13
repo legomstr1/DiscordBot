@@ -12,10 +12,13 @@ use crate::order::{Cents, Receipt, Unit};
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS seen_emails (gmail_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS seen_emails (email_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY,
+    -- One order per receipt, so a retry can't create a second one to charge for.
+    email_id TEXT UNIQUE,
     title TEXT NOT NULL,
+    warning TEXT NOT NULL,
     total INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'asked',
     dry_run INTEGER NOT NULL,
@@ -42,6 +45,10 @@ pub struct Store(Mutex<Connection>);
 #[derive(Debug, Clone)]
 pub struct Order {
     pub title: String,
+    /// Shown to the owner when asking about the order. Usually empty.
+    pub warning: String,
+    /// `asked`, then `posted` or `declined`.
+    pub status: String,
     pub total: Cents,
     /// Created in test mode. Stays that way even if the bot later goes live.
     pub dry_run: bool,
@@ -99,6 +106,21 @@ fn unit(r: &Row) -> rusqlite::Result<StoredUnit> {
     })
 }
 
+fn batch(conn: &Connection, order_id: i64, user: i64, state: &str) -> Result<Batch> {
+    let units = conn
+        .prepare(&format!(
+            "SELECT {UNIT_COLUMNS} FROM units
+             WHERE order_id = ? AND user_id = ? AND state = ? ORDER BY id"
+        ))?
+        .query_map(params![order_id, user, state], unit)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Batch {
+        order_id,
+        user_id: user as u64,
+        units,
+    })
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
@@ -113,22 +135,24 @@ impl Store {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn is_seen(&self, gmail_id: &str) -> Result<bool> {
+    pub fn is_seen(&self, email_id: &str) -> Result<bool> {
         Ok(self
             .conn()
-            .prepare("SELECT 1 FROM seen_emails WHERE gmail_id = ?")?
-            .exists([gmail_id])?)
+            .prepare("SELECT 1 FROM seen_emails WHERE email_id = ?")?
+            .exists([email_id])?)
     }
 
-    pub fn mark_seen(&self, gmail_id: &str) -> Result<()> {
+    pub fn mark_seen(&self, email_id: &str) -> Result<()> {
         self.conn()
-            .execute("INSERT OR IGNORE INTO seen_emails VALUES (?)", [gmail_id])?;
+            .execute("INSERT OR IGNORE INTO seen_emails VALUES (?)", [email_id])?;
         Ok(())
     }
 
     pub fn add_order(
         &self,
+        email_id: Option<&str>,
         title: &str,
+        warning: &str,
         receipt: &Receipt,
         units: &[Unit],
         dry_run: bool,
@@ -136,8 +160,8 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO orders (title, total, dry_run) VALUES (?, ?, ?)",
-            params![title, receipt.total, dry_run],
+            "INSERT INTO orders (email_id, title, warning, total, dry_run) VALUES (?, ?, ?, ?, ?)",
+            params![email_id, title, warning, receipt.total, dry_run],
         )?;
         let id = tx.last_insert_rowid();
         for u in units {
@@ -150,13 +174,26 @@ impl Store {
         Ok(id)
     }
 
+    pub fn order_for_email(&self, email_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM orders WHERE email_id = ?",
+                [email_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn order(&self, id: i64) -> Result<Order> {
         Ok(self.conn().query_row(
-            "SELECT title, total, message_id, dry_run FROM orders WHERE id = ?",
+            "SELECT title, total, message_id, dry_run, warning, status FROM orders WHERE id = ?",
             [id],
             |r| {
                 Ok(Order {
                     title: r.get(0)?,
+                    warning: r.get(4)?,
+                    status: r.get(5)?,
                     total: r.get(1)?,
                     dry_run: r.get(3)?,
                     message_id: r.get::<_, Option<i64>>(2)?.map(|m| m as u64),
@@ -181,6 +218,19 @@ impl Store {
             params![to, id, from],
         )?;
         Ok(n == 1)
+    }
+
+    /// Approved orders that never reached the channel because the bot stopped. Makes them `asked`
+    /// again and returns them.
+    pub fn take_unposted(&self) -> Result<Vec<i64>> {
+        Ok(self
+            .conn()
+            .prepare(
+                "UPDATE orders SET status = 'asked'
+                 WHERE status = 'posted' AND message_id IS NULL RETURNING id",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn set_message(&self, id: i64, message_id: u64) -> Result<()> {
@@ -238,39 +288,31 @@ impl Store {
         Ok(taken)
     }
 
-    /// Claims whose delay is over, moved to `sending` so they can't be changed or sent twice.
-    pub fn take_due(&self, now: i64) -> Result<Vec<Batch>> {
+    /// One person's claims whose delay is over, moved to `sending` so they can't be changed or sent
+    /// twice. Taken one at a time, so a crash leaves at most one request in doubt.
+    pub fn take_due(&self, now: i64) -> Result<Option<Batch>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let groups: Vec<(i64, i64)> = tx
-            .prepare(
+        let due: Option<(i64, i64)> = tx
+            .query_row(
                 "SELECT order_id, user_id FROM units WHERE state = 'pending'
-                 GROUP BY order_id, user_id HAVING MAX(due_at) <= ?",
-            )?
-            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut batches = Vec::new();
-        for (order_id, user) in groups {
-            let units = tx
-                .prepare(&format!(
-                    "SELECT {UNIT_COLUMNS} FROM units
-                     WHERE order_id = ? AND user_id = ? AND state = 'pending' ORDER BY id"
-                ))?
-                .query_map([order_id, user], unit)?
-                .collect::<rusqlite::Result<_>>()?;
-            tx.execute(
-                "UPDATE units SET state = 'sending'
-                 WHERE order_id = ? AND user_id = ? AND state = 'pending'",
-                [order_id, user],
-            )?;
-            batches.push(Batch {
-                order_id,
-                user_id: user as u64,
-                units,
-            });
-        }
+                 GROUP BY order_id, user_id HAVING MAX(due_at) <= ?
+                 ORDER BY MAX(due_at) LIMIT 1",
+                [now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((order_id, user)) = due else {
+            return Ok(None);
+        };
+        let batch = batch(&tx, order_id, user, "pending")?;
+        tx.execute(
+            "UPDATE units SET state = 'sending'
+             WHERE order_id = ? AND user_id = ? AND state = 'pending'",
+            [order_id, user],
+        )?;
         tx.commit()?;
-        Ok(batches)
+        Ok(Some(batch))
     }
 
     /// Record the outcome of a batch: `sent`, `unknown`, or `open` to release the items.
@@ -288,19 +330,17 @@ impl Store {
     }
 
     /// Requests cut off by a crash. They may or may not have reached Venmo, so never resend them.
-    pub fn recover_interrupted(&self) -> Result<Vec<StoredUnit>> {
+    /// They stay `sending` until passed to `finish`. Only call this before sending starts.
+    pub fn interrupted(&self) -> Result<Vec<Batch>> {
         let conn = self.conn();
-        let units = conn
-            .prepare(&format!(
-                "SELECT {UNIT_COLUMNS} FROM units WHERE state = 'sending'"
-            ))?
-            .query_map([], unit)?
+        let groups: Vec<(i64, i64)> = conn
+            .prepare("SELECT DISTINCT order_id, user_id FROM units WHERE state = 'sending'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        conn.execute(
-            "UPDATE units SET state = 'unknown' WHERE state = 'sending'",
-            [],
-        )?;
-        Ok(units)
+        groups
+            .into_iter()
+            .map(|(order_id, user)| batch(&conn, order_id, user, "sending"))
+            .collect()
     }
 
     pub fn venmo_user(&self, discord_id: u64) -> Result<Option<VenmoUser>> {
@@ -350,7 +390,9 @@ mod tests {
             subtotal: 300,
             total: 300,
         };
-        let id = s.add_order("t", &r, &units, true).unwrap();
+        let id = s
+            .add_order(Some("mail"), "t", "careful", &r, &units, true)
+            .unwrap();
         let ids = s.units(id).unwrap().iter().map(|u| u.id).collect();
         (s, id, ids)
     }
@@ -360,14 +402,10 @@ mod tests {
         let (s, o, u) = setup();
         s.claim(o, &u[..1], &u[..1], ANN, 100).unwrap();
         s.claim(o, &u[1..], &u[1..2], ANN, 130).unwrap();
-        assert!(s.take_due(129).unwrap().is_empty());
-        let b = s.take_due(130).unwrap();
-        assert_eq!(b.len(), 1);
-        assert_eq!((b[0].total(), b[0].names().as_str()), (200, "a, b"));
-        assert!(
-            s.take_due(999).unwrap().is_empty(),
-            "must not be sent twice"
-        );
+        assert!(s.take_due(129).unwrap().is_none());
+        let b = s.take_due(130).unwrap().unwrap();
+        assert_eq!((b.total(), b.names().as_str()), (200, "a, b"));
+        assert!(s.take_due(999).unwrap().is_none(), "must not be sent twice");
     }
 
     #[test]
@@ -383,7 +421,7 @@ mod tests {
     fn requested_items_are_locked_and_failures_release_them() {
         let (s, o, u) = setup();
         s.claim(o, &u, &u[..1], ANN, 10).unwrap();
-        let b = s.take_due(10).unwrap().remove(0);
+        let b = s.take_due(10).unwrap().unwrap();
         s.claim(o, &u, &[], ANN, 20).unwrap();
         assert_eq!(s.units(o).unwrap()[0].state, "sending");
         s.finish(&b, "open").unwrap();
@@ -391,13 +429,48 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_requests_are_not_resent() {
+    fn a_crash_leaves_one_request_in_doubt_and_never_resends_it() {
         let (s, o, u) = setup();
         s.claim(o, &u, &u[..1], ANN, 10).unwrap();
-        s.take_due(10).unwrap();
-        assert_eq!(s.recover_interrupted().unwrap().len(), 1);
-        assert!(s.take_due(999).unwrap().is_empty());
+        s.claim(o, &u, &u[1..], BOB, 11).unwrap();
+        s.take_due(20).unwrap();
+        let cut_off = s.interrupted().unwrap();
+        assert_eq!(cut_off.len(), 1);
+        assert_eq!((cut_off[0].user_id, cut_off[0].total()), (ANN, 100));
+        // Still reported after another restart, until it's marked.
+        assert_eq!(s.interrupted().unwrap().len(), 1);
+        assert_eq!(s.take_due(20).unwrap().unwrap().user_id, BOB);
+        s.finish(&cut_off[0], "unknown").unwrap();
         assert_eq!(s.units(o).unwrap()[0].state, "unknown");
+        assert!(s.take_due(999).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_receipt_makes_one_order() {
+        let (s, o, _) = setup();
+        assert_eq!(s.order_for_email("mail").unwrap(), Some(o));
+        assert_eq!(s.order_for_email("other").unwrap(), None);
+        let r = Receipt {
+            lines: vec![],
+            subtotal: 1,
+            total: 1,
+        };
+        assert!(s.add_order(Some("mail"), "t", "", &r, &[], true).is_err());
+        // Test orders have no email, and there can be many.
+        s.add_order(None, "t", "", &r, &[], true).unwrap();
+        s.add_order(None, "t", "", &r, &[], true).unwrap();
+    }
+
+    #[test]
+    fn an_order_that_was_never_posted_is_asked_about_again() {
+        let (s, o, _) = setup();
+        assert!(s.take_unposted().unwrap().is_empty());
+        assert!(s.advance(o, "asked", "posted").unwrap());
+        assert_eq!(s.take_unposted().unwrap(), [o]);
+        assert_eq!(s.order(o).unwrap().status, "asked");
+        assert!(s.advance(o, "asked", "posted").unwrap());
+        s.set_message(o, 5).unwrap();
+        assert!(s.take_unposted().unwrap().is_empty());
     }
 
     #[test]

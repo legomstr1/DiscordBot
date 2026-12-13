@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "star-inbox",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    // Mail from anyone else is refused. The last one sends Gmail's forwarding confirmation.
+    "SENDERS": "orders@eat.grubhub.com,orders@doordash.com,forwarding-noreply@google.com"
+  },
+  // Shared with the bot's INBOX_TOKEN. Set it with `npx wrangler secret put INBOX_TOKEN`.
+  "secrets": { "required": ["INBOX_TOKEN"] },
+  "durable_objects": { "bindings": [{ "name": "INBOX", "class_name": "Inbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Inbox"] }]
+}

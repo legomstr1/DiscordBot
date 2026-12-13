@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
+use ego_tree::iter::Edge;
 use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
 
@@ -14,7 +15,11 @@ fn selector(css: &str) -> Selector {
 
 /// Visible text fragments, trimmed, with bullets and blanks removed.
 fn fragments(el: ElementRef) -> Vec<String> {
-    el.text()
+    // Layout tables hold whole emails in one cell. Nothing we need is in a cell that big, and
+    // reading each one fully would let deeply nested tables stall the bot.
+    el.descendants()
+        .take(500)
+        .filter_map(|n| n.value().as_text())
         .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
         .map(|t| {
             t.trim_matches(|c: char| c.is_whitespace() || c == '•')
@@ -80,27 +85,55 @@ pub fn parse_grubhub(html: &str) -> Result<Receipt> {
 /// Visible text, one fragment per line.
 fn text(html: &str) -> Vec<String> {
     let doc = Html::parse_document(html);
-    doc.root_element()
-        .descendants()
-        .filter_map(|n| match n.value() {
-            Node::Text(t) => {
-                let hidden = n.ancestors().any(|a| {
-                    a.value()
-                        .as_element()
-                        .is_some_and(|e| matches!(e.name(), "style" | "script" | "head" | "title"))
-                });
-                let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                (!hidden && !t.is_empty()).then_some(t)
+    let mut lines = Vec::new();
+    // One pass, counting the hidden elements we're inside: checking every ancestor of every
+    // fragment would let a deeply nested email stall the bot.
+    let mut hidden = 0;
+    for edge in doc.root_element().traverse() {
+        let (node, opening) = match edge {
+            Edge::Open(node) => (node, true),
+            Edge::Close(node) => (node, false),
+        };
+        match node.value() {
+            Node::Element(e) if matches!(e.name(), "style" | "script" | "head" | "title") => {
+                if opening {
+                    hidden += 1;
+                } else {
+                    hidden -= 1;
+                }
             }
-            _ => None,
-        })
-        .collect()
+            Node::Text(t) if opening && hidden == 0 => {
+                let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !t.is_empty() {
+                    lines.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
-/// Delivery services also send status updates and adverts; those have no subtotal.
-pub fn looks_like_receipt(html: &str) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kind {
+    Receipt,
+    /// Has a price and a total, but no subtotal to check the items against.
+    Unclear,
+    /// A status update or advert.
+    Other,
+}
+
+pub fn classify(html: &str) -> Kind {
     let t = text(html).join(" ").to_lowercase();
-    t.contains("subtotal") && t.contains('$')
+    if !t.contains('$') {
+        Kind::Other
+    } else if t.contains("subtotal") {
+        Kind::Receipt
+    } else if t.contains("total") {
+        Kind::Unclear
+    } else {
+        Kind::Other
+    }
 }
 
 /// The priced part of the email, with contact details removed, for sending to Gemini.
@@ -151,10 +184,23 @@ mod tests {
 
     #[test]
     fn tells_receipts_from_other_mail() {
-        assert!(looks_like_receipt(SAMPLE));
-        assert!(!looks_like_receipt(
-            "<p>Your order is on its way! Save $5 next time</p>"
-        ));
+        assert_eq!(classify(SAMPLE), Kind::Receipt);
+        assert_eq!(classify("<p>Total: $12.00</p>"), Kind::Unclear);
+        for other in [
+            "<p>Your order is on its way! Save $5 next time</p>",
+            "<style>/* subtotal $ */</style><p>Hello</p>",
+        ] {
+            assert_eq!(classify(other), Kind::Other);
+        }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_stall() {
+        let html = "<b>$<i>".repeat(60_000);
+        let start = std::time::Instant::now();
+        assert_eq!(classify(&html), Kind::Other);
+        assert!(parse_grubhub(&"<table><tr><td>1".repeat(15_000)).is_err());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]

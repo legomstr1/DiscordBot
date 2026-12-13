@@ -43,13 +43,16 @@ impl Venmo {
             .header("User-Agent", USER_AGENT)
             .bearer_auth(&self.token)
             .send()
-            .await?;
+            .await
+            // The URL holds the person's username, which shouldn't reach the logs.
+            .map_err(|e| e.without_url())?;
         ensure!(
             res.status().is_success(),
             "Venmo lookup failed ({})",
             res.status()
         );
-        Ok(pick_user(&res.json().await?, username))
+        let found = res.json().await.map_err(|e| e.without_url())?;
+        Ok(pick_user(&found, username))
     }
 
     pub async fn request(

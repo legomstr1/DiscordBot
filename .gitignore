@@ -6,3 +6,13 @@
 api_keys.config
 credentials.json
 token.json
+
+# Cloudflare inbox
+node_modules
+.wrangler
+.dev.vars
+worker-configuration.d.ts
+
+# Saved receipts and emails, which hold personal details
+/*.html
+/*.eml

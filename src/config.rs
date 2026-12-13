@@ -12,7 +12,12 @@ pub struct Config {
     pub gemini: Option<GeminiConfig>,
     pub claim_delay_secs: i64,
     pub data_dir: PathBuf,
-    pub receipt_senders: Vec<String>,
+    pub inbox: InboxConfig,
+}
+
+pub struct InboxConfig {
+    pub url: String,
+    pub token: String,
 }
 
 pub struct GeminiConfig {
@@ -33,8 +38,11 @@ fn required<T: FromStr>(name: &str) -> Result<T> {
     v.parse().map_err(|_| anyhow!("{name} is not valid"))
 }
 
-pub fn data_dir() -> PathBuf {
-    var("DATA_DIR").unwrap_or_else(|| "data".into()).into()
+pub fn inbox() -> Result<InboxConfig> {
+    Ok(InboxConfig {
+        url: required("INBOX_URL")?,
+        token: required("INBOX_TOKEN")?,
+    })
 }
 
 pub fn gemini() -> Option<GeminiConfig> {
@@ -70,13 +78,8 @@ impl Config {
             dry_run,
             gemini: gemini(),
             claim_delay_secs,
-            data_dir: data_dir(),
-            receipt_senders: var("RECEIPT_SENDERS")
-                .unwrap_or_else(|| "orders@eat.grubhub.com,orders@doordash.com".into())
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            data_dir: var("DATA_DIR").unwrap_or_else(|| "data".into()).into(),
+            inbox: inbox()?,
         })
     }
 }

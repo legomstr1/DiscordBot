@@ -7,3 +7,5 @@ services:
     volumes:
       - ./data:/data
     restart: unless-stopped
+    # Time to finish a Venmo request that is already going out
+    stop_grace_period: 90s
