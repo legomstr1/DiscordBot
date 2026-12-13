@@ -36,12 +36,18 @@ fn cells(row: ElementRef) -> Vec<ElementRef> {
         .collect()
 }
 
+/// An amount taken off the bill, such as `- $5.00`.
+fn discount(text: &str) -> Option<Cents> {
+    text.starts_with(['-', '−', '–', '('])
+        .then(|| parse_dollars(text))?
+}
+
 /// GrubHub's layout: item rows are `quantity | name + options | price`, and amounts are
 /// `label | price`.
 pub fn parse_grubhub(html: &str) -> Result<Receipt> {
     let doc = Html::parse_document(html);
     let mut lines = Vec::new();
-    let (mut subtotal, mut total) = (None, None);
+    let (mut subtotal, mut total, mut discounts) = (None, None, 0);
 
     for row in doc.select(&selector("tr")) {
         let cells = cells(row);
@@ -71,6 +77,11 @@ pub fn parse_grubhub(html: &str) -> Result<Receipt> {
                 subtotal = subtotal.or_else(amount);
             } else if label.starts_with("total charge") {
                 total = total.or_else(amount);
+            } else if subtotal.is_some() && total.is_none() {
+                discounts += rest
+                    .iter()
+                    .find_map(|c| discount(&fragments(*c).join(" ")))
+                    .unwrap_or(0);
             }
         }
     }
@@ -79,6 +90,7 @@ pub fn parse_grubhub(html: &str) -> Result<Receipt> {
         lines,
         subtotal: subtotal.context("no \"Items subtotal\" row")?,
         total: total.context("no \"Total charge\" row")?,
+        discounts,
     })
 }
 
@@ -119,14 +131,26 @@ pub enum Kind {
     Receipt,
     /// Has a price and a total, but no subtotal to check the items against.
     Unclear,
+    /// A cancellation. GrubHub includes the whole receipt in these.
+    Canceled,
+    /// A scheduled order that isn't confirmed yet. The same receipt comes again once it is.
+    Scheduled,
     /// A status update or advert.
     Other,
 }
 
 pub fn classify(html: &str) -> Kind {
+    static CANCELED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"cancell?ed your (scheduled )?order|order from .{1,80} has been cancell?ed")
+            .unwrap()
+    });
     let t = text(html).join(" ").to_lowercase();
     if !t.contains('$') {
         Kind::Other
+    } else if CANCELED.is_match(&t) {
+        Kind::Canceled
+    } else if t.contains("is scheduled for delivery on") {
+        Kind::Scheduled
     } else if t.contains("subtotal") {
         Kind::Receipt
     } else if t.contains("total") {
@@ -176,7 +200,7 @@ mod tests {
         assert_eq!(r.lines[0].name, "Rogan Josh");
         assert_eq!(r.lines[0].detail, "Mild, Extra rice");
         assert_eq!(r.lines[1].quantity, 2);
-        assert_eq!((r.subtotal, r.total), (2960, 4122));
+        assert_eq!((r.subtotal, r.total, r.discounts), (2960, 3622, 500));
         let units = r.units().unwrap();
         assert_eq!(units.len(), 3);
         assert_eq!(units.iter().map(|u| u.owed).sum::<i64>(), 4122);
@@ -195,6 +219,26 @@ mod tests {
     }
 
     #[test]
+    fn canceled_and_scheduled_orders_are_not_receipts() {
+        let with =
+            |intro: &str| classify(&SAMPLE.replace("<p>Hi Pat, thanks for your order!</p>", intro));
+        for canceled in [
+            "We've cancelled your order <b>#12345</b> with <b>Cafe</b> scheduled for <b>Monday</b>",
+            "You've successfully canceled your Scheduled Order.",
+            "Unfortunately, your order from Cafe has been canceled.",
+        ] {
+            assert_eq!(with(canceled), Kind::Canceled);
+        }
+        let scheduled =
+            "Your order <b>#12345</b> is scheduled for delivery on <b>Sunday, July 27,</b>";
+        assert_eq!(with(scheduled), Kind::Scheduled);
+        // The confirmation that follows a scheduled order.
+        let confirmed =
+            "Your food should arrive between <b>8:30pm – 8:40pm on Sunday, July 27.</b>";
+        assert_eq!(with(confirmed), Kind::Receipt);
+    }
+
+    #[test]
     fn deep_nesting_does_not_stall() {
         let html = "<b>$<i>".repeat(60_000);
         let start = std::time::Instant::now();
@@ -209,7 +253,7 @@ mod tests {
         for private in ["555", "Example Street", "02139", "pat@", "Hi Pat"] {
             assert!(!t.contains(private), "{private} leaked:\n{t}");
         }
-        for kept in ["Rogan Josh", "Lamb Vindaloo", "$41.22"] {
+        for kept in ["Rogan Josh", "Lamb Vindaloo", "$36.22"] {
             assert!(t.contains(kept), "{kept} missing:\n{t}");
         }
     }

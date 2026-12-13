@@ -4,7 +4,7 @@
 
 1. Your Gmail forwards receipts to the bot's address on your domain, and the bot sends you a DM asking
    if each one was a group order.
-2. If you say yes, it posts the items in your channel. Each price includes a share of fees, tax and tip.
+2. If you say yes, it posts the items in your channel. Each price includes a share of fees, tax and tip, before any discounts.
 3. People pick what they ordered. First-timers get a form asking for their Venmo username, which
    the bot checks and remembers.
 4. After 45 seconds without changes, the bot sends each person one Venmo request for all their picks.

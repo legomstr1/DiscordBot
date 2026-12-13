@@ -50,13 +50,19 @@ If something fails, the receipt stays in the inbox:
 - **A receipt it can't read:** after three tries it DMs you, and deletes the receipt once the DM is
   delivered.
 
+GrubHub puts a full receipt in two emails that shouldn't be split. For a **cancellation**, the bot only
+DMs you. It skips the email for a **scheduled** order, because the same receipt comes again once the
+restaurant confirms.
+
 Each receipt makes only one order, even if the bot restarts partway and asks you about it twice.
 
 ## Splitting
 
-Each item's share is `total × price ÷ subtotal`, so fees, tax, tip and discounts are all spread by
-price. Amounts are whole cents, and the shares always add up to exactly the total. An item with
-quantity 2 can be claimed by two people.
+Each item's share is `full total × price ÷ subtotal`, so fees, tax and tip are all spread by price.
+The full total is what was charged plus any discounts, such as promo codes, so discounts stay with
+whoever placed the order. Fees that were waived or reduced count only for what was actually charged.
+Amounts are whole cents, and the shares always add up to exactly the full total. An item with quantity 2
+can be claimed by two people.
 
 A receipt is refused unless its items add up to its subtotal. That catches most misreadings, whether
 by the script or by Gemini, and you see the result before it's posted.

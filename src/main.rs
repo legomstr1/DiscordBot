@@ -64,9 +64,11 @@ async fn parse(file: &str, http: Option<&reqwest::Client>) -> Result<()> {
         }
     };
     println!(
-        "Subtotal {}, total {}",
+        "Subtotal {}, charged {}, discounts {}, to split {}",
         dollars(receipt.subtotal),
-        dollars(receipt.total)
+        dollars(receipt.total),
+        dollars(receipt.discounts),
+        dollars(receipt.full_total())
     );
     for u in receipt.units()? {
         println!("{:>9}  {} {}", dollars(u.owed), u.name, u.detail);

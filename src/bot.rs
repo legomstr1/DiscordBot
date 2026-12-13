@@ -502,7 +502,7 @@ impl App {
             .map(|u| format!("• {}: {}", clip(&u.name, 60), dollars(u.owed)))
             .collect();
         let description = format!(
-            "{}Total {}. Each item's share, including fees, tax and tip:\n{}",
+            "{}Total before discounts: {}. Each item's share, including fees, tax and tip:\n{}",
             order.warning,
             dollars(order.total),
             items.join("\n")
@@ -650,6 +650,22 @@ impl App {
                     );
                     return self.try_dm(ctx, self.owner(), &text).await;
                 }
+                Kind::Canceled => {
+                    let warning = unverified_warning(email);
+                    let text = format!(
+                        "{warning}An order was canceled: \"{}\". If you already split it, delete the \
+                         post and cancel any Venmo requests yourself.",
+                        email.subject
+                    );
+                    return self.try_dm(ctx, self.owner(), &text).await;
+                }
+                Kind::Scheduled => {
+                    info!(
+                        "skipped \"{}\": waiting for the confirmation",
+                        email.subject
+                    );
+                    return Ok(());
+                }
                 Kind::Other => {
                     info!("skipped \"{}\": not a receipt", email.subject);
                     return Ok(());
@@ -791,7 +807,7 @@ fn order_embeds(
     };
     let intro = format!(
         "{test}Pick what you ordered below. Prices include a share of fees, tax and tip ({} \
-         total).\n\n",
+         total before discounts).\n\n",
         dollars(order.total)
     );
     units

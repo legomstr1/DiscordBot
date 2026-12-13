@@ -21,7 +21,10 @@ pub struct Line {
 pub struct Receipt {
     pub lines: Vec<Line>,
     pub subtotal: Cents,
+    /// What was charged, after discounts.
     pub total: Cents,
+    /// Promo codes and other amounts taken off, as a positive number.
+    pub discounts: Cents,
 }
 
 /// One claimable thing. A line with quantity 2 becomes two units.
@@ -29,12 +32,17 @@ pub struct Receipt {
 pub struct Unit {
     pub name: String,
     pub detail: String,
-    /// Share of the final total, including fees, tax and tip.
+    /// Share of the total before discounts, including fees, tax and tip.
     pub owed: Cents,
 }
 
 impl Receipt {
-    /// Split the total in proportion to price. The units always add up to exactly `total`.
+    /// What the order cost before discounts. This is the amount that gets split.
+    pub fn full_total(&self) -> Cents {
+        self.total + self.discounts
+    }
+
+    /// Split the full total in proportion to price. The units always add up to exactly that.
     ///
     /// Fails if the items don't add up to the subtotal, which means the receipt was misread.
     pub fn units(&self) -> Result<Vec<Unit>> {
@@ -42,6 +50,14 @@ impl Receipt {
         ensure!(
             self.subtotal > 0 && self.total > 0,
             "missing subtotal or total"
+        );
+        ensure!(self.discounts >= 0, "a discount has the wrong sign");
+        // Fees, tax and tip only add to the subtotal, so a lower total means a missed discount.
+        ensure!(
+            self.full_total() >= self.subtotal,
+            "the total before discounts, {}, is less than the subtotal, {}",
+            dollars(self.full_total()),
+            dollars(self.subtotal)
         );
         ensure!(
             self.lines
@@ -87,7 +103,7 @@ impl Receipt {
                 });
             }
         }
-        for (unit, owed) in units.iter_mut().zip(allocate(self.total, &weights)) {
+        for (unit, owed) in units.iter_mut().zip(allocate(self.full_total(), &weights)) {
             unit.owed = owed;
         }
         Ok(units)
@@ -145,6 +161,7 @@ mod tests {
             lines,
             subtotal,
             total,
+            discounts: 0,
         }
         .units()
         .unwrap()
@@ -178,16 +195,24 @@ mod tests {
             lines: vec![line(1, 860)],
             subtotal: 2050,
             total: 3000,
+            discounts: 0,
         };
         assert!(r.units().is_err());
     }
 
     #[test]
-    fn discounts_lower_everyones_share() {
-        assert_eq!(
-            owed(vec![line(1, 1000), line(1, 1000)], 2000, 1500),
-            [750, 750]
-        );
+    fn discounts_are_not_shared() {
+        let mut r = Receipt {
+            lines: vec![line(1, 1000), line(1, 1000)],
+            subtotal: 2000,
+            total: 1900,
+            discounts: 500,
+        };
+        let owed: Vec<_> = r.units().unwrap().iter().map(|u| u.owed).collect();
+        assert_eq!(owed, [1200, 1200]);
+        // A discount that was missed leaves a total below the subtotal.
+        r.discounts = 0;
+        assert!(r.units().is_err());
     }
 
     #[test]

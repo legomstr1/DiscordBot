@@ -161,7 +161,7 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO orders (email_id, title, warning, total, dry_run) VALUES (?, ?, ?, ?, ?)",
-            params![email_id, title, warning, receipt.total, dry_run],
+            params![email_id, title, warning, receipt.full_total(), dry_run],
         )?;
         let id = tx.last_insert_rowid();
         for u in units {
@@ -389,6 +389,7 @@ mod tests {
             lines: vec![],
             subtotal: 300,
             total: 300,
+            discounts: 0,
         };
         let id = s
             .add_order(Some("mail"), "t", "careful", &r, &units, true)
@@ -454,6 +455,7 @@ mod tests {
             lines: vec![],
             subtotal: 1,
             total: 1,
+            discounts: 0,
         };
         assert!(s.add_order(Some("mail"), "t", "", &r, &[], true).is_err());
         // Test orders have no email, and there can be many.
